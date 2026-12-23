@@ -9,7 +9,7 @@ Lean エクスポートにおける式ノードの統計を取ると、**後の�
 
 しかし、元の NDJSON ファイルでは永続式と証明専用式が全ページに混在しています。そのままでは証明チェックが終わっても同じ 4 KiB ページ内に永続式が 1 つ残っているだけでページを解放できません。
 
-AITP の [src/arena/interner.rs](https://github.com/wogikaze/AITP/blob/main/src/arena/interner.rs) は **永続／証明分離 Compaction** と **簡潔データ構造 `CompactRemap`（Rank ビットベクタ）** によってこの問題を解決し、`mathlib` の最大 RSS を **1,855 MiB → 875 MiB** まで半減させました。
+AITP の [src/arena/interner.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/arena/interner.rs) は **永続／証明分離 Compaction** と **簡潔データ構造 `CompactRemap`（Rank ビットベクタ）** によってこの問題を解決し、導入時に `mathlib` の最大 RSS を **1,855 MiB → 875 MiB** まで半減させました。
 
 ## 1. 分割仮想アドレス空間 `BulkSlab::alloc_split`
 
@@ -59,7 +59,7 @@ fn alloc_split(p_bytes: usize, q_bytes: usize) -> Option<Self> {
 
 永続ルート（参照される定数の型・定義本体・全帰納型・リカーサ規則）から逆順スキャンで到達可能ノードを `bits: Vec<u64>`（1 bit/node）にマークします。
 
-さらに、ロードフェーズで「512K ノード（`long_edge_distance() = 524_288`）以上離れた過去ノードを参照するエッジ」を `long_edge_bits` に事前記録しておき、それらも永続領域へ昇格させます。これにより、後続の定理が遠い過去の証明部分項を稀に参照しても、すでに退避済みの `O_TMPFILE` ページを再フォールトする頻度をほぼゼロに抑えます。
+さらに、ロードフェーズで「512K ノード（`long_edge_distance() = 524_288`）以上離れた過去ノードを参照するエッジ」を `long_edge_bits` に事前記録しておき、それらも永続領域へ昇格させます。到達性のマーク付けは最大 8 スレッドで並列に行います。これにより、後続の定理が遠い過去の証明部分項を稀に参照しても、すでに退避済みの `O_TMPFILE` ページを再フォールトする頻度をほぼゼロに抑えます。
 
 ## 3. `Vec<u32>`（880 MiB）から `CompactRemap`（41 MiB）へ
 
@@ -129,18 +129,37 @@ impl CompactRemap {
 3. **書き込み側（`dst`）の `popcnt` ゼロ化**: 64K ノード単位の並列タイル（`s_start = s << 16`、必ず 64 の倍数）の先頭で `next_p = cum[s_start >> 6]`、`next_q = p_aligned + (s_start - next_p)` を 1 回初期化すれば、タイル内の全 `dst` は単純な `+1` インクリメントだけで計算できます。
 4. **ウェーブ退避の O(1) 化**: 書き出し完了済みの証明領域上限は `remap.rank0(wave_end_ie)` で O(1) 取得でき、ウェーブごとに旧スラブと新 `q` スラブの両方を即座に `MADV_DONTNEED` で解放します。
 
-## 4. `compact_min_nodes` の閾値設計
+## 4. 分割するかどうかの閾値
 
-当初 `compact_min_nodes()` は `16_000_000` に設定されており、`navier-stokes-euler`（26M）や `cslib`（22M）は Compaction が効いて `kefir` より低い RSS を達成していた一方、`std`（11.7M）・`cedar`（12M）・`con-leche`（13M）は閾値未満で無圧縮のままになっていました。
+`compact_min_nodes()` は、式がいくつ以上あれば分割するかを決めます。Compaction 自体が安くなるたびに、`16_000_000` → `8_000_000` → **`4_000_000`** と下げてきました。v0.1.0 では `init` も分割されます。分割に約 20 ms かかりますが、最大 RSS は 348 MiB から 174 MiB に下がりました（ワーカーごとのヒープ縮小も合わせた値）。
 
-`CompactRemap` により Compaction 自体のピークコストと実行時間が十分小さくなったことで、閾値を **`8_000_000`** へ引き下げた結果、`init`（4.5M）の高速性を維持したまま中規模 3 コーパスでも大幅に RSS を削減できました。
+式が 800 万個未満なら、ローダはノードをファイルではなくメモリに置きます。そのほうが速く、ワーカーのヒープが膨らむ前に分割で解放されるからです。
 
-| コーパス | 変更前 RSS | 変更後 RSS (`de05f38`) | 削減幅 |
+**1 ワーカーのときは分割しません。** 分割には命令数の約 5% がかかり、1 ワーカーではそれを取り戻せないからです。代わりに、式が 100 万個以上ならアリーナ全体を無名の一時ファイルに置き、検査済みの範囲を退避します。
+
+```rust
+pub(crate) fn compact_min_nodes() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        if std::env::var("AITP_COMPACT_FORCE").is_ok_and(|v| v == "1") {
+            1_000_000 // PGO の学習用
+        } else if one_worker() {
+            usize::MAX
+        } else {
+            4_000_000
+        }
+    })
+}
+```
+
+| コーパス | `CompactRemap` 導入前 | `de05f38` | v0.1.0 |
 |---|---:|---:|---:|
-| `std` | 417.1 MiB | **252.0 MiB** | **-165.1 MiB (-40%)** |
-| `cedar` | 437.3 MiB | **272.0 MiB** | **-165.3 MiB (-38%)** |
-| `con-leche` | 506.6 MiB | **372.6 MiB** | **-134.0 MiB (-26%)** |
-| `mathlib` | 1854.9 MiB | **875.4 MiB** | **-979.5 MiB (-53%)** |
+| `std` | 417.1 MiB | 252.0 MiB | **200.9 MiB** |
+| `cedar` | 437.3 MiB | 272.0 MiB | **222.5 MiB** |
+| `con-leche` | 506.6 MiB | 372.6 MiB | **289.4 MiB** |
+| `mathlib` | 1854.9 MiB | 875.4 MiB | **817.8 MiB** |
+
+v0.1.0 での減少は、閾値だけでなく[ワーカーヒープの縮小](/memory/sliding-eviction.md)と[名前のファイル退避](/ingestion/name-level-interning.md)も合わせた結果です。
 
 ## 関連ページ
 

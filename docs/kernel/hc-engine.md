@@ -1,13 +1,13 @@
 ---
 title: ハッシュコンシング検査器 hc の設計
-description: NbE を廃してハッシュコンシング遅延 δ 簡約を採用した理由、Val/Scope/Env 表現、20-bit bvar_mask による未使用引数 PLACEHOLDER 化、固定長 lossy キャッシュとコールドパス分離。
+description: NbE を廃してハッシュコンシング遅延 δ 簡約を採用した理由、Val/Scope/Env 表現、59-bit 自由変数マスクによる未使用引数 PLACEHOLDER 化、union-find、固定長 lossy キャッシュとコールドパス分離。
 ---
 
 # ハッシュコンシング検査器 `hc` の設計
 
 依存型理論の型検査器では、実行時間の 80% 以上が **定義的等価判定（`is_def_eq`）と弱頭部正規化（WHNF）** に費やされます。
 
-初期の AITP は置換ベースカーネルと NbE (Normalization by Evaluation) を併用していましたが、現在は NbE をコードベースから完全に削除し、`leck-kernel` に着想を得た **ハッシュコンシング遅延 δ 簡約エンジン `hc`**（[src/kernel/hc/](https://github.com/wogikaze/AITP/tree/main/src/kernel/hc)）単独で全 safe 宣言を検査しています。
+初期の AITP は置換ベースカーネルと NbE (Normalization by Evaluation) を併用していましたが、現在は NbE をコードベースから完全に削除し、`leck-kernel` に着想を得た **ハッシュコンシング遅延 δ 簡約エンジン `hc`**（[src/kernel/hc/](https://github.com/wogikaze/AITP/tree/v0.1.0/src/kernel/hc)）単独で全 safe 宣言を検査しています。
 
 ## 1. なぜ NbE をやめてハッシュコンシング遅延 δ (`hc`) に統一したか
 
@@ -54,11 +54,11 @@ enum Val {
 - `h_head(v)` がループ無しで **O(1)**
 - スパイン再構築に伴う一時 `Vec` 確保がゼロ
 
-## 3. 20-bit `bvar_mask` による未使用束縛変数の `PLACEHOLDER` 化
+## 3. 59-bit の自由変数マスクによる未使用束縛変数の `PLACEHOLDER` 化
 
 依存型の証明項では、非依存関数型 `A → B`（内部的には `Pi(A, B)` で `bvar 0` が `B` に現れない）や、使われない補題引数が大量に現れます。これらを律儀に環境 `Env` へ積むと、全く同じ式なのに「使わないスロットの値だけが異なる別環境」が大量生成され、ハッシュコンシングのヒット率が崩壊します。
 
-`hc` は `Arena::metas` の **20-bit 厳密 `bvar_mask`** を使い、クロージャ構築時に本体が参照しない環境スロットをすべて定数 **`PLACEHOLDER: V = 1`** へ置き換えます（環境トリミング / projection）。
+`hc` は `Arena::metas` の **59-bit の正確な自由変数マスク** を使い、クロージャ構築時に本体が参照しない環境スロットをすべて定数 **`PLACEHOLDER: V = 1`** へ置き換えます（環境トリミング / projection）。
 
 ```rust
 // 式 body が参照する自由 de Bruijn 変数だけを抽出し、
@@ -74,7 +74,7 @@ const PLACEHOLDER: V = 1;
 
 `h_eq`（等価判定）や `h_core`（コア WHNF）は 1 秒あたり数千万回呼ばれます。もしキャッシュミス時の重い比較ロジックを同じ関数内にインライン展開してしまうと、キャッシュヒット時にも大量のcallee-saved レジスタ退避（プロローグ／エピローグのスピル）が発生し、命令数が 10〜20% 膨らみます。
 
-AITP では **ファストパス（`a == b`・キャッシュヒット）を最小限の `#[inline]` 関数に保ち、ミス経路を `#[inline(never)]` へ明示分離**しています（[src/kernel/hc/eq.rs](https://github.com/wogikaze/AITP/blob/main/src/kernel/hc/eq.rs)）。
+AITP では **ファストパス（`a == b`・キャッシュヒット）を最小限の `#[inline]` 関数に保ち、ミス経路を `#[inline(never)]` へ明示分離**しています（[src/kernel/hc/eq.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/kernel/hc/eq.rs)）。
 
 ```rust
 #[inline]
@@ -98,13 +98,30 @@ fn h_eq_after_miss(&mut self, a: V, b: V, lo: V, hi: V) -> R<bool> {
 
 さらに、落としても健全性が壊れない等価キャッシュ（`equal`）などには、リサイズ・再ハッシュのコストが掛かる標準 `HashMap` ではなく、**エポック番号付き固定長オープンアドレス／lossy テーブル** を採用することで、リセット時の `memset` すら省略（エポック整数を `+1` するだけ）しています。
 
-## 5. `Stop` のゼロサイズ化
+## 5. union-find で等しい値をまとめる
+
+等価キャッシュが覚えるのは「この 2 つは等しい」という組だけです。`a ≡ b` と `b ≡ c` を確かめても、`a ≡ c` はもう一度比較することになります。
+
+v0.1.0 は値の ID の上に **union-find** を持ち、等しいと分かった値を同じ組にまとめます。変換の成功だけでなく、`v` とその WHNF や δ 展開の結果も同じ組に入れます。キャッシュミス経路の最初で代表元を比べ、同じなら比較せずに `true` を返します。
+
+```rust
+let ra = self.hc.heap.uf_find(a);
+let rb = self.hc.heap.uf_find(b);
+if ra == rb {
+    return Ok(true);
+}
+```
+
+- **2 層ヒープとの整合**: 代表元には必ず Tier-0 の値を優先します。Tier-1 をリセットしても、残った Tier-0 の組は壊れません。ロールバック時は、捨てる範囲を指す親リンクを切ります。
+- **効果**: `con-leche` の命令数が約 12% 減りました。`init` では約 0.2% の負担です。
+
+## 6. `Stop` のゼロサイズ化
 
 `hc` のエラー型 `struct Stop;` はデバッグ情報や文字列を持たない **0 バイトのユニット構造体（ZST）** にしています。これにより `Result<V, Stop>` は 8 バイト、`Result<bool, Stop>` はわずか 1 バイト（ニッチ最適化）に収まり、全再帰関数の戻り値が単一レジスタで返ります。
 
 ## 関連ページ
 
-- 次章: [遅延 δ 簡約・投機的等価判定・Nat 展開順](/kernel/lazy-delta-defeq.md)
+- 次章: [派生規則とフィールドの直接読み出し](/kernel/derived-rules.md)
 - メモリ構造: [スライディング退避と 2 層ワーカーヒープ](/memory/sliding-eviction.md)
 
 ## 参考文献

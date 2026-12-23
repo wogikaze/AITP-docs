@@ -7,7 +7,7 @@ description: 末尾プローブによる事前配列確保、tail-shrinking チ�
 
 `mathlib.ndjson` は 6.7 GB・約 1.2 億行の NDJSON ファイルです。これを汎用 JSON パーサ（`serde_json`）で単スレッド読み込みすると、それだけで 20 秒以上・数百億命令を消費します。
 
-AITP の [src/reader/parallel_ndjson.rs](https://github.com/wogikaze/AITP/blob/main/src/reader/parallel_ndjson.rs) は、**`lean4export` 3.1/3.2 の構造的不変条件を活かしたシングルパス並列ローダ**を実装し、6.7 GB のパース・式構築・名前解決を **約 1.5 秒** で完了させます。
+AITP の [src/reader/parallel_ndjson.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/reader/parallel_ndjson.rs) は、**`lean4export` 3.1/3.2 の構造的不変条件を活かしたシングルパス並列ローダ**を実装し、6.7 GB のパース・式構築・名前解決を並列に行います。逐次ローダと比べた差は大きく、後述するフォールバックの事例では `mathlib` の時間が 15.82 s から 12.47 s に変わりました。
 
 ## 1. 末尾プローブと事前サイズ確定
 
@@ -53,7 +53,7 @@ let step: u64 = if data_len < (128 << 20) {
 {"app":{"arg":12345,"fn":12344},"ie":12346}
 ```
 
-AITP はホットパスで `serde_json` を一切呼ばず、リテラル比較（8 バイト単位の `u64` unaligned read）と **SWAR (SIMD Within A Register)** による 8 桁並列 10 進パースを組み合わせます。
+AITP はホットパスで `serde_json` を一切呼ばず、リテラル比較（8 バイト単位の `u64` unaligned read）と **SWAR (SIMD Within A Register)** による 8 桁並列 10 進パースを組み合わせます。v0.1.0 の高速スキャナは、式のほかに名前と `Const` のレコードも直接読みます。
 
 ### 8 バイト一括 10 進パース（SWAR）
 
@@ -73,7 +73,21 @@ let x = ((x & 0x00FF_0000_00FF_0000) >> 16) + ((x & 0x0000_00FF_0000_00FF) * 100
 let val = ((x >> 32) + ((x & 0xFFFF) * 10000)) as u32;
 ```
 
-このアルゴリズム（Daniel Lemire / Wojciech Muła らの SWAR 10 進変換を応用）は、ループと条件分岐を消して **最大 8 桁の整数パースを数サイクル** で完了します。さらに `lam` や `forallE` の `name` フィールドのように検査で使わない整数は、数値化（3 回の乗算）すら省いた `skip_u32_delim` で読み飛ばします。
+このアルゴリズム（Daniel Lemire / Wojciech Muła らの SWAR 10 進変換を応用）は、ループと条件分岐を消して **最大 8 桁の整数パースを数サイクル** で完了します。### SSSE3 があれば積和 3 回で変換する
+
+桁の検出までは SWAR のまま、数値への変換だけを SIMD の積和命令に置き換えています。スカラ演算 14 個が積和 3 回になり、`init-prelude` の命令数が約 2% 減りました。SSSE3 のないターゲットでは、上の SWAR 変換を使います。
+
+```rust
+let x = _mm_cvtsi64_si128(x as i64);
+let x = _mm_maddubs_epi16(x, _mm_set1_epi16(0x010A)); // 2 桁ずつ（最大 99）
+let x = _mm_madd_epi16(x, _mm_set1_epi32(0x0001_0064)); // 4 桁ずつ（最大 9999）
+let x = _mm_packs_epi32(x, x);
+_mm_cvtsi128_si32(_mm_madd_epi16(x, _mm_set1_epi32(0x0001_2710))) as u32
+```
+
+### 読み飛ばす数値と、連番の ID
+
+`lam` や `forallE` の `name` フィールドのように検査で使わない整数は、数値化（3 回の乗算）すら省いた `skip_u32_delim` で読み飛ばします。
 
 ```rust
 #[inline(always)]
@@ -97,9 +111,13 @@ fn skip_u32_delim(bytes: &[u8], pos: &mut usize) -> bool {
 }
 ```
 
+行末の `ie` は必ず連番なので、数値として読まず、**次に来るはずの ID の文字列と 8 バイト比較**します。次の ID の文字列も、桁上がりまでは 1 回の加算で作れます。
+
+ID が 9 桁（1 億以上）になると 8 バイトに収まりません。以前は `mathlib` の最後の約 1 割が汎用パーサに落ちていました。v0.1.0 では、上位の桁も比べる 2 本目のループに切り替えて最後まで高速経路で読みます。
+
 ## 3. AVX2 / SSE2 による改行・JSON 文字列終端スキャン
 
-改行検索（`\n`）および JSON 文字列終端検索（`"`・`\`・制御文字 `< 0x20` のいずれか）は [src/reader/simd.rs](https://github.com/wogikaze/AITP/blob/main/src/reader/simd.rs) で AVX2（32 B/iter）→ SSE2（16 B/iter）→ SWAR（8 B/iter）の 3 段フォールバックを実装しています。
+改行検索（`\n`）および JSON 文字列終端検索（`"`・`\`・制御文字 `< 0x20` のいずれか）は [src/reader/simd.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/reader/simd.rs) で AVX2（32 B/iter）→ SSE2（16 B/iter）→ SWAR（8 B/iter）の 3 段フォールバックを実装しています。
 
 ```rust
 #[cfg(target_arch = "x86_64")]
@@ -161,6 +179,7 @@ pub(crate) enum ScannedDecl {
 高速パースであっても信頼境界は崩しません。
 
 - **前方参照の拒否**: 各 `Const` / `Proj` / 宣言が参照する `ie`・`in`・`il` が自身の位置より前であることをフェーズ 1・2a で厳密検証し、違反があれば即座に `Ok(None)` で安全にフォールバック（または拒否）します。
+- **JSON の厳密さ**: 同じキーが 2 回現れるオブジェクトは、読み手によって解釈が分かれるため拒否します。形式 3.2 の公理に未知のキーがある場合も拒否します。高速スキャナは定型から外れた行を受け付けず、`src/reader/json.rs` の一般デコーダに回して判定します。
 - **連番厳密検証**: チャンク終了時に `cursor.index() == cursor.end()` と `out.in_cursor == out.in_end` を確認し、飛び番や重複 ID を 100% 検出します。
 
 ## 関連ページ

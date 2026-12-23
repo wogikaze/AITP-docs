@@ -1,13 +1,13 @@
 ---
 title: 8B パック式表現と SoA メタデータ
-description: 全 AST ノードを 64-bit ワードに収めるタグ設計、WideStore 退避、4 バイト AtomicU32 の 20-bit loose-bvar ビットマスクと遅延計算。
+description: 全 AST ノードを 64-bit ワードに収めるタグ設計、WideStore 退避、8 バイト AtomicU64 の 59-bit 自由変数マスクと遅延計算。
 ---
 
 # 8B パック式表現と SoA メタデータ
 
 `mathlib` には **1.13 億個**の式ノードが存在します。一般的な Rust の `enum Expr`（24〜32 バイト）で保持すると、式配列だけで **2.7〜3.6 GiB** を消費し、ポインタ追跡のたびにキャッシュミスが発生します。
 
-AITP は [src/arena/packed.rs](https://github.com/wogikaze/AITP/blob/main/src/arena/packed.rs) と [src/arena/interner.rs](https://github.com/wogikaze/AITP/blob/main/src/arena/interner.rs) で **8 バイト（`u64`）パック式表現** と **SoA (Structure of Arrays) 遅延メタデータ** を採用し、1.13 億ノードの式表現を **8 B/node** に圧縮しています。
+AITP は [src/arena/packed.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/arena/packed.rs) と [src/arena/interner.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/arena/interner.rs) で **8 バイト（`u64`）パック式表現** と **SoA (Structure of Arrays) 遅延メタデータ** を採用し、1.13 億ノードの式本体を **8 B/node** に圧縮しています。検査に使うメタデータも 8 B/node ですが、こちらは必要な範囲だけを常駐させます。
 
 ## 1. 64-bit ワードへのビットパッキング (`packed.rs`)
 
@@ -74,60 +74,51 @@ pub(crate) fn unpack(word: u64, wide: &WideStore) -> Node {
 
 `Let` や `Proj` は全ノードの数 % 未満ですが、並列ロード中に複数スレッドから同時に追加されます。`WideStore` は指数的にサイズが増える 40 個の固定バケット（`256 << b` 要素）を `[AtomicPtr<(Node, u32)>; 40]` で持ち、一度確保した要素を一切移動しないため、**読み取り側はロックもアトミックも無しに O(1) でアクセス**できます。
 
-## 2. SoA レイアウトと 4 バイト遅延メタデータ (`Arena::metas`)
+## 2. SoA レイアウトと 8 バイト遅延メタデータ (`Arena::metas`)
 
-ノード本体（`u64`）とメタデータ（`AtomicU32`）を AoS（12〜16 バイト構造体）ではなく **SoA（別配列）** に分離しています。
+ノード本体（`u64`）とメタデータ（`AtomicU64`）を AoS（16 バイト構造体）ではなく **SoA（別配列）** に分離しています。
 
 - **キャッシュ効率**: 構造比較や子ノード展開だけを行う処理では `nodes` 配列だけを読めばよく、キャッシュライン 64 B あたり **8 ノード** が入ります。
-- **独立したページ退避**: `metas` はノードから再計算可能であるため、無名メモリ（`MAP_PRIVATE | MAP_ANONYMOUS`）に置き、`MADV_DONTNEED` でゼロクリア解放してもディスク書き込みコストが一切かかりません。
+- **独立したページ退避**: `metas` はノードから再計算可能です。分割したアリーナでは無名メモリ（`MAP_PRIVATE | MAP_ANONYMOUS`）に置き、`MADV_DONTNEED` でゼロクリア解放してもディスク書き込みコストが一切かかりません。
 
-### 32-bit メタデータのビット配置
+### 64-bit メタデータのビット配置
 
 ```text
-bit  31     : UNIV_PARAM_BIT    (宇宙パラメータ Level::Param を含むか)
-bit  30     : META_READY_BIT    (1 = 計算済み, 0 = 未計算・遅延計算トリガ)
-bit  29     : HAS_LOCAL_BIT     (Node::Local を含むか)
-bits 28..22 : loose_bvar_range  (7 bit: min(max_bvar + 1, 127); 0 なら閉項!)
-bit  21     : IS_BVAR_BIT       (ノード自身が Bvar か)
-bit  20     : BVAR_MASK_OVERFLOW (bvar >= 20 が存在するか)
-bits 19..0  : bvar_mask         (自由 de Bruijn 変数 0..20 の厳密ビットマスク)
+bit  63     : UNIV_PARAM_BIT     (宇宙パラメータ Level::Param を含むか)
+bit  62     : META_READY_BIT     (1 = 計算済み, 0 = 未計算・遅延計算トリガ)
+bit  61     : HAS_LOCAL_BIT      (Node::Local を含むか)
+bit  60     : IS_BVAR_BIT        (ノード自身が Bvar か)
+bit  59     : BVAR_MASK_OVERFLOW (番号 59 以上の自由変数が存在するか)
+bits 58..0  : 自由 de Bruijn 変数 0..58 の正確なビットマスク
 ```
 
-この設計の核心は **bits `0..20` の 20-bit 厳密 `bvar_mask`** です。
+初版の `de05f38` では 4 バイトで、マスクは 20 bit でした。20 段より深い束縛では「どの変数を読むか」が分からず、式を歩いて調べるか、余分な環境を抱えるしかありませんでした。**8 バイトに広げて 59 段まで正確にした**ことで、[クロージャの環境の切り詰め](/kernel/hc-engine.md)がマスク 1 語で決まります。union-find などと合わせ、`con-leche` の命令数は 15% 減りました。
 
-1. `bvar_range == 0` なら式は完全に閉じており、環境 `Env` に関わらず同一値として共有（Tier-0 配置）できます。
-2. バインダ `Lam` / `Pi` の本体が変数 `0` を参照するか（`(meta & 1) != 0`）を **1 命令で O(1) 判定**できます。参照しない束縛変数には環境へ `PLACEHOLDER` を積むことで、不要な引数評価と環境分岐を完全に消滅させます（詳しくは [ハッシュコンシング検査器 `hc`](/kernel/hc-engine.md)）。
-3. バインダを 1 段くぐったときのメタデータ更新もビットシフトだけで O(1) 計算できます。
+1. マスクとあふれビットが 0 なら式は閉じており、環境 `Env` に関わらず同一値として共有（Tier-0 配置）できます。
+2. バインダ `Lam` / `Pi` の本体が変数 `0` を参照するかを **1 回のビット検査**で判定できます。
+3. バインダを 1 段くぐったときのメタデータ更新も、ビットシフトだけで計算できます。
 
 ```rust
+/// バインダ本体のメタデータを、バインダの外側から見たものに変える。
 #[inline(always)]
-fn under_binder_meta(m: u32) -> u32 {
-    let bv_in = (m >> BVAR_SHIFT) & BVAR_FIELD_MASK;
-    let bv = if bv_in == 0 {
-        0
-    } else if bv_in == BVAR_SAT {
-        BVAR_SAT
-    } else {
-        bv_in - 1
-    };
-    let mask = if bv == 0 {
-        0
-    } else {
-        let mask_in = m & BVAR_MASK_ALL;
-        // bit 0（束縛された変数）を右シフトで落とし、overflow bit 20 を維持
-        (mask_in >> 1) | (mask_in & BVAR_MASK_OVERFLOW)
-    };
-    mask | (bv << BVAR_SHIFT) | (m & (HAS_LOCAL_BIT | UNIV_PARAM_BIT)) | META_READY_BIT
+fn under_binder_meta(m: u64) -> u64 {
+    // あふれビットはマスクのすぐ上にある。それ自身は残り、マスクの最上位にも
+    // 降りてくる。深い変数がバインダに届くころには、保守的に「読む」側へ倒れる。
+    (m & BVAR_MASK_ALL_BITS) >> 1
+        | (m & (BVAR_MASK_OVERFLOW | HAS_LOCAL_BIT | UNIV_PARAM_BIT))
+        | META_READY_BIT
 }
 ```
 
+あふれビットが立った式だけは `h_free_mask` が式を反復的に歩き、127 番未満の変数を `u128` のマスクで求めます。歩く量には上限があり、超えたときは「すべて読む」とみなします。
+
 ## 3. フラットポインタによる境界チェック・チャンク間接参照の排除
 
-凍結後のベース `Arena` は連続した単一スラブ（`BulkSlab`）上に配置されます。ワーカーのオーバーレイ `Arena` に `base_flat: *const u64`・`base_meta_flat: *const AtomicU32`・`base_flat_len: usize` をキャッシュしておくことで、**全参照の 99% 以上を占めるベース参照が 1 回の比較＋1 回のポインタ加算**で完結します。
+凍結後のベース `Arena` は連続した単一スラブ（`BulkSlab`）上に配置されます。ワーカーのオーバーレイ `Arena` に `base_flat: *const u64`・`base_meta_flat: *const AtomicU64`・`base_flat_len: usize` をキャッシュしておくことで、**全参照の 99% 以上を占めるベース参照が 1 回の比較＋1 回のポインタ加算**で完結します。
 
 ```rust
 #[inline(always)]
-pub(crate) fn meta_of(&self, id: ExprId) -> u32 {
+pub(crate) fn meta_of(&self, id: ExprId) -> u64 {
     let index = id.index();
     if index < self.base_flat_len {
         let m = unsafe { (*self.base_meta_flat.add(index)).load(Ordering::Relaxed) };
@@ -144,7 +135,7 @@ pub(crate) fn meta_of(&self, id: ExprId) -> u32 {
 ## 関連ページ
 
 - 次章: [Compaction と Rank ビットベクタ](/memory/compaction-rank.md)
-- `bvar_mask` の活用: [ハッシュコンシング検査器 `hc`](/kernel/hc-engine.md)
+- 自由変数マスクの活用: [ハッシュコンシング検査器 `hc`](/kernel/hc-engine.md)
 
 ## 参考文献
 

@@ -7,7 +7,7 @@ description: 未使用バインダ名のスキップ、16 バイト CompactRawNa
 
 `mathlib.ndjson` には **476 万個以上** の名前レコード (`{"in": ...}`) が含まれます。しかし、その大半は `lam` / `forallE` のローカル変数名であり、型検査の soundness には一切関与しません（de Bruijn インデックスだけで意味が決まります）。
 
-すべての名前を文字列連結して `HashMap<String, u32>` にインターニングすると、数百 MiB のヒープ確保とシングルスレッドのボトルネックが発生します。AITP は [src/reader/loader.rs](https://github.com/wogikaze/AITP/blob/main/src/reader/loader.rs) と [src/arena/name.rs](https://github.com/wogikaze/AITP/blob/main/src/arena/name.rs) で **遅延マーク＋32 シャード並列インターニング** と **Level/Params 圧縮** を行っています。
+すべての名前を文字列連結して `HashMap<String, u32>` にインターニングすると、数百 MiB のヒープ確保とシングルスレッドのボトルネックが発生します。AITP は [src/reader/loader.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/reader/loader.rs) と [src/arena/name.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/arena/name.rs) で **遅延マーク＋32 シャード並列インターニング** と **Level/Params 圧縮** を行っています。
 
 ## 1. 16 バイト `CompactRawName` とワーカー専有バイトスラブ
 
@@ -25,6 +25,8 @@ pub(crate) struct CompactRawName {
     pub(crate) slab: u32,
 }
 ```
+
+名前レコードは、式ではないレコードの約半分を占めます。v0.1.0 では式と同じ高速スキャナが直接読み、文字列は 16 バイトずつ「コピーしながら終端とエスケープを調べる」1 本のループで取り込みます。
 
 ### Lean 名前の一意エンコーディング（衝突防止）
 
@@ -60,6 +62,12 @@ pub fn as_str(&self) -> &'static str {
 }
 ```
 
+### 検査中は名前そのものをファイルへ追い出す
+
+型検査は名前を ID で比べるので、名前の文字列が要るのはエラー表示など一部だけです。それでも `mathlib` では、文字列が 50 MiB、その表が 13 MiB、検査タスクの配列が 26 MiB、常駐したままでした。
+
+v0.1.0 では、これ以上書き込まれないことが決まった時点で `move_to_file` が内容を無名の一時ファイルへ写し、**同じアドレスに `MAP_PRIVATE | MAP_FIXED` で貼り直します**。既存のポインタや `&'static str` はそのまま有効です。検査中は一定間隔で `MADV_DONTNEED` を呼び、読まれたページも再び手放します。この処理は glibc ビルドだけで行い、合計 1 MiB 未満なら何もしません。
+
 ## 4. `Univ` / `Levels` のキャッシュ階層と 4 バイト `Params`
 
 Lean の定数適用 `Const(name, us)` では、宇宙レベル列 `us` の大半が「長さ 0（`[]`）」「長さ 1（`[u]`）」「長さ 2（`[u, v]`）」です。AITP はこれを 3 段階で高速化しています。
@@ -74,6 +82,8 @@ Lean の定数適用 `Const(name, us)` では、宇宙レベル列 `us` の大�
 const PARAM_LEN_SHIFT: u32 = 28;
 const PARAM_INDEX_MASK: u32 = (1u32 << PARAM_LEN_SHIFT) - 1;
 ```
+
+宇宙レベルの生成では、同じ束縛の `succ` / `max` / `imax` が何度も現れます。直近に作った 2048 個を小さな表に覚え、インターナの検索を減らしています。
 
 ## 関連ページ
 

@@ -7,7 +7,7 @@ description: 証明無関係性の優先適用、予算付き適応的投機比�
 
 型検査の命令数と最悪ケース計算量を決定づけるのは、`is_def_eq(a, b)` が **「展開せずに済む比較をどれだけ早く終わらせられるか」** と **「どちらの項をどの順に展開するか」** です。
 
-同じ定理を検証しても、展開順序の選び方 1 つで計算量が $O(n)$ から $O(2^n)$ や $O(2^{32})$ へ爆発することがあります。本章では [src/kernel/hc/eq.rs](https://github.com/wogikaze/AITP/blob/main/src/kernel/hc/eq.rs) と [src/kernel/hc/reduce.rs](https://github.com/wogikaze/AITP/blob/main/src/kernel/hc/reduce.rs) に実装された等価判定戦略を詳説します。
+同じ定理を検証しても、展開順序の選び方 1 つで計算量が $O(n)$ から $O(2^n)$ や $O(2^{32})$ へ爆発することがあります。本章では [src/kernel/hc/eq.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/kernel/hc/eq.rs) と [src/kernel/hc/reduce.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/kernel/hc/reduce.rs) に実装された等価判定戦略を詳説します。
 
 ## 1. 証明無関係性 (Proof Irrelevance) と構造体・単一要素型 η
 
@@ -18,7 +18,7 @@ AITP は `a`・`b` を WHNF 展開する前に、次の安価なチェックを�
 1. **同一性短絡**: `a == b` → 即 `true`（1 命令）
 2. **証明無関係性 (`is_proof`)**: 型が `Prop` であることが分かれば、証明項を一切展開せず型の等価性だけで即 `true`（`perf/irrelevance-before-evaluation` を 20 ms で通過）
 3. **定数の事前分類 (`FastConst::proof_class`)**: ロード凍結時に各定数が「常に証明を返す」「絶対に証明を返さない」かを静的分類し、不要な型推論 `h_infer` すら省略
-4. **Lean 4.38 拡張 η 規則**: 関数 η・構造体 η（`is_structure`）・単一要素型 η（`is_unit_like`、引数が 0 個または証明のみの単一コンストラクタ帰納型）を、`renovation/` 仕様に完全準拠して処理
+4. **Lean 4.38 拡張 η 規則**: 関数 η・構造体 η・単一要素型 η（引数が 0 個または証明のみの単一コンストラクタ帰納型）を、`renovation/` 仕様に完全準拠して処理
 
 ## 2. 適応的予算付き投機比較 (`h_speculate`)
 
@@ -39,7 +39,8 @@ const PROJ_SPECULATION: u64 = 128;
 1. まず小さな予算（初期 `2048` ステップ）の範囲で引数比較を投機実行（`h_speculate`）します。
 2. 予算内に一致すれば δ 展開を丸ごと回避して即 `true`。
 3. 予算超過で中断された場合は **中間結果をメモ化せず破棄** し、`f` を δ 展開する通常経路へ戻ります。
-4. 逆に深い木構造（`args-before-unfold-tree`）では、進捗に応じて予算を段階的に上限 `SPECULATION_MAX` まで拡張し、無駄な仕事量を $O(\text{unfold\_work})$ に抑えつつ木全体を $\Theta(n)$ で処理します。
+4. 続けて投機する余力がないときも、最初の 128 ステップ（`PROBE_SPECULATION`）だけは引数を比べます。`(x + a) % 2^64 = (y + b) % 2^64` のような式は、引数なら数ステップで一致しますが、`Nat.mod` を展開すると $2^{64}$ まで数えかねないためです。
+5. 逆に深い木構造（`args-before-unfold-tree`）では、進捗に応じて予算を段階的に上限 `SPECULATION_MAX` まで拡張し、無駄な仕事量を $O(\text{unfold\_work})$ に抑えつつ木全体を $\Theta(n)$ で処理します。
 
 ### 投機中のビッグ整数爆発ガード
 
@@ -79,7 +80,7 @@ Nat.add (Nat.rec 0 (fun _ acc => Nat.add acc x) (2^32 - 1)) x
 
 従来の `h_reduce_nat(Nat.add a b)` は常に左引数 `a` から `h_number(a)` を試していたため、**`a` の中にある `2^32 - 1` 段の `Nat.rec` を延々と展開し続けてスタックと 4.7 GB のメモリを食い尽くした挙句、最後に右引数 `b = x` が数値でないことに気づいて失敗**していました。
 
-修正はわずか 20 行（[src/kernel/hc/reduce.rs](https://github.com/wogikaze/AITP/blob/main/src/kernel/hc/reduce.rs#L725-L765)）：
+修正はわずか 20 行（[src/kernel/hc/reduce.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/kernel/hc/reduce.rs#L995-L1034)）：
 
 1. **O(1) キャッシュ短絡**: すでに WHNF キャッシュに非 `Nat` が入っている引数が片方でもあれば即 `None`。
 2. **第 2 引数（`b`）優先評価**: `Nat.add` / `Nat.sub` / `Nat.mul` / `Nat.pow` は第 2 引数で構造再帰するため、左引数がアキュムレータになりやすい。両辺とも開項（または両辺とも閉項）かつ `a` が即値リテラルでない場合は **`b` を先に評価** する。
@@ -104,7 +105,7 @@ let b_first = if self.h_top(a) == 0 && self.h_top(b) != 0 {
 };
 ```
 
-この変更だけで `con-leche` は **クラッシュ（11.9 s / 4.7 GB）→ 1.67 s / 504 MiB（現在 1.82 s / 372.6 MiB）** へと劇的に改善されました。
+この変更だけで `con-leche` は **クラッシュ（11.9 s / 4.7 GB）→ 1.67 s / 504 MiB** となり、v0.1.0 では 1.08 s / 289.4 MiB です。
 
 ## 5. 逆に「やってはいけなかった」最適化（リバート事例）
 
@@ -117,7 +118,7 @@ let b_first = if self.h_top(a) == 0 && self.h_top(b) != 0 {
 
 ## 関連ページ
 
-- 前章: [ハッシュコンシング検査器 `hc` の設計](/kernel/hc-engine.md)
+- 前章: [派生規則とフィールドの直接読み出し](/kernel/derived-rules.md)
 - 次章: [Copying-GC 評価器 `fast_eval` と健全性検証](/kernel/fast-eval.md)
 
 ## 参考文献

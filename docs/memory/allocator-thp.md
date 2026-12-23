@@ -7,7 +7,7 @@ description: glibc mallopt (M_MMAP_THRESHOLD / M_TRIM_THRESHOLD) による即座
 
 Rust プログラムの最大 RSS と小入力の命令数は、アプリケーションのアルゴリズムだけでなく **C ランタイムのヒープアロケータと Linux カーネルの Transparent Huge Pages (THP)** の挙動に大きく左右されます。
 
-AITP の [src/main.rs](https://github.com/wogikaze/AITP/blob/main/src/main.rs) では、実行ターゲット（glibc / musl）と入力ファイルサイズに応じて、**最初のヒープ確保が走る前に** アロケータと THP ポリシーを精密に制御しています。
+AITP の [src/main.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/main.rs) では、実行ターゲット（glibc / musl）と入力ファイルサイズに応じて、**最初のヒープ確保が走る前に** アロケータと THP ポリシーを精密に制御しています。
 
 ## 1. glibc ビルド：`mallopt` で動的 mmap 閾値上昇を封じる
 
@@ -77,6 +77,8 @@ AITP は `main()` 開始直後に `prctl(PR_SET_THP_DISABLE, 1)` で一時的に
 | `< 16 MiB` の通常ファイル | `OnGrowth` | 最初は 4 KiB ページのまま開始。もし小さな入力が巨大な計算（`perf/grind-*` 等）へ展開して RSS が 32 MiB を超えた瞬間だけ `PR_SET_THP_DISABLE = 0` で THP を有効化 |
 | `>= 16 MiB`（musl） | `Small` | 汎用ヒープは 4 KiB ページを維持し、明示的に `MADV_HUGEPAGE` を指定した巨大スラブ（`BulkSlab`・`RawNameSlab`）だけ 2 MiB ページ化 |
 | `>= 16 MiB`（glibc）/ stdin | `Inherited` | OS のデフォルト THP 設定を復元 |
+
+小さな入力では、プログラム自身のコードページも無視できません。Linux はコードを 1 か所読むと周囲 64 KiB をまとめてマップするため、AITP はコード領域を 16 KiB 単位でマップし直し、使わないコードが RSS に載るのを防いでいます。
 
 ```rust
 // 小入力の途中から巨大な計算へ膨らんだ場合だけ THP を動的に有効化

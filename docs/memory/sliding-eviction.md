@@ -11,7 +11,7 @@ AITP は **ファイル順スライディングウィンドウによるギャッ
 
 ## 1. スライディングウィンドウとギャップ退避 (`scheduler.rs`)
 
-並列型検査では、各ワーカーがファイル順に近いバッチで宣言を取り出します。ワーカーごとに「今まさに検査中の宣言が参照する式範囲 `[min_ie..max_ie]`」を共有アトミック配列に公開し、一定量（`EVICT_STEP_IE`）の式を検査し終えるたびに **どのワーカーも触っていない完了済み区間（ギャップ）** を特定して `MADV_DONTNEED` で解放します。
+並列型検査では、各ワーカーがファイル順に近いバッチで宣言を取り出します。ワーカーごとに「今まさに検査中の宣言が参照する式範囲 `[min_ie..max_ie]`」を共有アトミック配列に公開し、全ワーカー合計で 65,536 個（`EVICT_STEP_IE`）の式を検査し終えるたびに **どのワーカーも触っていない完了済み区間（ギャップ）** を特定して `MADV_DONTNEED` で解放します。
 
 ```text
 証明領域 [evict_start .. arena_total)
@@ -24,7 +24,18 @@ AITP は **ファイル順スライディングウィンドウによるギャッ
 - **ファイルバック `nodes`**: `O_TMPFILE` 上にデータが残るため、万が一まれな後方参照が起きても透過的に再フォールトされ健全性は壊れません。
 - **無名 `metas`**: `MADV_DONTNEED` でゼロページに戻ります。`META_READY_BIT == 0` がそのまま「未計算」を意味するため、再参照時は `meta_of_cold` が自動的に再計算します。
 
-`mathlib` の 10 秒間の並列チェック中、この機構によってプロセス全体の RSS は **860〜930 MiB の平坦な帯域** に完璧に張り付きます（[ベンチマーク実測](/architecture/benchmarks.md)）。
+モジュールをまたぐ定義展開は、退避済みの古いページを読み戻します。そこで 8 回に 1 回（式 1 億個以上では 4 回に 1 回）は、証明領域の先頭から掃き直します。`mathlib` の最大 RSS は v0.1.0 で 817.8 MiB です。
+
+### 1 ワーカーではアリーナを分割せずに退避する
+
+1 ワーカーのときは [Compaction](/memory/compaction-rank.md) をせず、アリーナ全体を一時ファイルに置きます。この場合、読み戻されたページは永続式と証明専用式が混ざったまま増えていきます。そこで `/proc/self/statm` で常駐しているファイルページを調べ、上限を超えたら、検査中の窓以外をすべて退避します。
+
+```rust
+// アリーナの半分のバイト数。上限 560 MiB。
+let file_budget = (arena_total * 8).min(560 << 20);
+```
+
+上限を 320 MiB まで下げると `mathlib` が同じページを何度も読み戻し、8% 遅くなりました。
 
 ## 2. 共有ヒープの罠と「ワーカー専有 2 層ヒープ」への転換
 
@@ -33,7 +44,7 @@ AITP は **ファイル順スライディングウィンドウによるギャッ
 1. **リセット頻発による +14% の命令数増**: 8 スレッドが同時に値を追加するためヒープ上限に 8 倍速く到達し、リセットに伴う再評価とキャッシュライン競合（CAS）が命令数を押し上げました。
 2. **2 世代同時常駐の RSS 増**: 世代交代型 GC や共有リセット中は新旧 2 世代がメモリに同時常駐し、小〜中規模コーパス（`init`・`cedar`）の RSS 予算を圧迫しました。
 
-現在の [src/kernel/hc/heap.rs](https://github.com/wogikaze/AITP/blob/main/src/kernel/hc/heap.rs) は **完全なワーカー専有・非アトミック・2 層仮想スラブ設計** を採用しています。
+現在の [src/kernel/hc/heap.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/kernel/hc/heap.rs) は **完全なワーカー専有・非アトミック・2 層仮想スラブ設計** を採用しています。
 
 ```rust
 /// 28-bit 値 ID の最上位 bit (bit 27) で Tier-0 / Tier-1 を O(1) 判別
@@ -109,29 +120,22 @@ if (cur_v1 >= 3_000_000 && dv1 >= 786_432 && dv1.saturating_mul(4) >= keep_v1)
 }
 ```
 
-さらにワーカーあたりのソフト上限 `heap_limit_for(arena_nodes, threads)` を入力の式数とスレッド数に応じて動的にスケーリングします（[src/kernel/hc/mod.rs](https://github.com/wogikaze/AITP/blob/main/src/kernel/hc/mod.rs)）。
+さらに、ワーカーあたりの上限 `heap_limit_for(arena_nodes, threads)` を入力の式数とスレッド数で決めます（[src/kernel/hc/mod.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/kernel/hc/mod.rs)）。閉じた値（Tier-0）の数の上限は次の通りです。
 
-```rust
-pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
-    heap_limit_override().unwrap_or_else(|| {
-        if arena_nodes < 100_000 { 24_000 }
-        else if arena_nodes < 500_000 { 64_000 }
-        else if arena_nodes < 1_000_000 { 160_000 }
-        else if threads >= 6 {
-            if arena_nodes < 8_000_000 { 380_000 }
-            else if arena_nodes < 13_500_000 { 140_000 } // std / cedar / con-leche
-            else if arena_nodes < 16_000_000 { 160_000 }
-            else if arena_nodes < 32_000_000 { 340_000 } // cslib / nse
-            else { 230_000 }                             // mathlib
-        } else {
-            // 4 スレッド帯 (init 等)
-            if arena_nodes < 8_000_000 { 202_000 } else { 278_000 }
-        }
-    })
-}
-```
+| 式の数 | 1 ワーカー | 2〜5 ワーカー | 6 ワーカー以上 |
+|---|---:|---:|---:|
+| 10 万未満 | 24,000（2 万以上は 40,900） | 8,000 | 8,000 |
+| 50 万未満 | 64,000 | 64,000 | 40,000 |
+| 100 万未満 | 160,000 | 160,000 | 160,000 |
+| 800 万未満 | 1,550,000 | 202,000 | **100,000** |
+| 1,350 万未満 | 1,550,000 | 278,000 | **100,000** |
+| 1,600 万未満 | 1,550,000 | 205,000 | **100,000** |
+| 3,200 万未満 | 510,000 | 510,000 | **100,000** |
+| それ以上（`mathlib` など） | 415,000 | 415,000 | **100,000** |
 
-6〜8 スレッド時にワーカーヒープを 140k〜230k 値に抑えることで、**各ワーカーのワーキングセットが L3 キャッシュに収まり（壁時間短縮）かつ 8 スレッド合計の RSS を 100〜160 MiB 程度に抑え込む**ことができます。
+ローカル変数を含む開いた値（Tier-1）は次々に入れ替わるので、**L2 キャッシュに収まること**が重要です。`c4-standard-8` は 8 vCPU = 4 コア × 2 スレッドで、6 ワーカー以上では 2 つのワーカーが 1 コアの L2 を分け合います。そこで上限は「閉じた値の 1/4、6 ワーカー以上では最大 50,000 個」とし、閉じた値を 100,000 個にした現在は 25,000 個です。閉じた値を多く持っていた時点の計測では、96,000 個から 50,000 個に減らすだけで `init`・`std`・`cedar`・`con-leche` が 2〜4% 速くなり、命令数の増加は 1% 以内でした。
+
+8 ワーカーでは、ヒープの合計が最大 RSS の大半を占めます。閉じた値を 560,000 個から 100,000 個へ減らすと、`std`・`cedar`・`con-leche` の命令数は 5〜8% 増えます。それでもキャッシュに載る割合が増えるため、**時間は変わらず、RSS は 150〜200 MiB 減りました**。これより小さくすると時間も延びます。逆に 1 ワーカーではヒープが 1 つで済むので、大きく取って再計算を減らします。
 
 ## 関連ページ
 
@@ -142,5 +146,5 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
 
 1. Jean-Christophe Filliâtre, Sylvain Conchon. *Type-Safe Modular Hash-Consing*. ML Workshop, 2006. https://usr.lmf.cnrs.fr/~jcf/publis/hash-consing2.pdf
 2. Henry Lieberman, Carl Hewitt. *A Real-Time Garbage Collector Based on the Lifetimes of Objects* (Generational hypothesis). CACM 26(6), 1983. https://dl.acm.org/doi/10.1145/358141.358147
-3. Paul R. Wilson. *Uniprocessor Garbage Collection Techniques*. IWMM 1992. https://www.cs.utexas.edu/~wilson/papers/allocsrv.pdf
+3. Paul R. Wilson. *Uniprocessor Garbage Collection Techniques*. IWMM 1992. https://link.springer.com/chapter/10.1007/BFb0017182
 4. Linux `mmap(2)` (`MAP_NORESERVE`) & `madvise(2)` (`MADV_DONTNEED`). https://man7.org/linux/man-pages/man2/madvise.2.html

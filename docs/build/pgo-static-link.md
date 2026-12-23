@@ -1,13 +1,13 @@
 ---
 title: セルフホスト PGO・非 PIE 静的リンク・プロファイリング
-description: scripts/arena-build.sh の 2モード＋小型39 fixture PGO 学習、crtbeginS.o 差し替えによる .eh_frame 40万命令起動コスト削除、SIGPROF と attribution プロファイリング基盤。
+description: scripts/arena-build.sh の 2モード＋小型 56 fixture PGO 学習、crtbeginS.o 差し替えによる .eh_frame 40万命令起動コスト削除、SIGPROF と attribution プロファイリング基盤。
 ---
 
 # セルフホスト PGO・非 PIE 静的リンク・プロファイリング
 
 アルゴリズムとメモリレイアウトを極限まで詰めた後、最後に **10〜15% の命令数削減と小テストの起動コスト半減** をもたらすのが、コンパイラ・リンカ・プロファイリング層の最適化です。
 
-本章では [scripts/arena-build.sh](https://github.com/wogikaze/AITP/blob/main/scripts/arena-build.sh) に実装されたビルド技術と、AITP 内蔵のプロファイリング基盤を解説します。
+本章では [scripts/arena-build.sh](https://github.com/wogikaze/AITP/blob/v0.1.0/scripts/arena-build.sh) に実装されたビルド技術と、AITP 内蔵のプロファイリング基盤を解説します。
 
 ## 1. セルフホスト 2 モード＋小型 fixture PGO
 
@@ -15,7 +15,7 @@ PGO (Profile-Guided Optimization) は、分岐予測ヒント・ホット／コ�
 
 AITP は **ビルド時にその場の `rustc` 自身で計測ビルド→学習→最適化ビルドを完結させるセルフホスト PGO** を採用し、`mismatched == 0` をビルド条件として強制しています。
 
-### 学習ワークロードの 3 系統設計
+### 学習ワークロードの 3 系統
 
 単一の学習入力（例：`Init` だけ）では、大規模コーパスでのみ動く Compaction パスや、小テスト専用の単スレッドローダが「実行回数 0 = コールドコード」と誤認され、かえって遅くなります。AITP は 1 回のビルドで 3 系統の実行パスを合算して学習します。
 
@@ -25,18 +25,18 @@ RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$work/raw -Cllvm-args=-instrprof-atomic
     "${build[@]}"
 
 # 2. Pass 1..2: Compaction + Tier-0/1 リセット経路を学習 (cslib / nse / mathlib 向け)
-#    Pass 3:    非 Compaction 高速経路を学習 (init / reachability 向け)
+#    Pass 3:    アリーナを分割しない 1 ワーカーの経路を学習
 for run in $(seq "${PGO_REPEAT:-3}"); do
     if (( run <= 2 )); then
         AITP_COMPACT_FORCE=1 AITP_HC_HEAP=190000 \
             LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$BIN" "$input" >/dev/null || [[ $? == 1 ]]
     else
-        AITP_COMPACT_FORCE=0 \
+        AITP_THREADS=1 \
             LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$BIN" "$input" >/dev/null || [[ $? == 1 ]]
     fi
 done
 
-# 3. 小型 39 fixture で単スレッドローダ・リテラル・eta・射影経路も学習
+# 3. 小型 56 fixture で単スレッドローダ・リテラル・eta・射影経路も学習
 for fix in "$root"/tests/spec-diff/fixtures/accept/{Literal,Eta,ProjQuot}*.ndjson; do
     [[ -f $fix ]] || continue
     LLVM_PROFILE_FILE="$work/raw/small-%p-%m.profraw" "$BIN" "$fix" >/dev/null || [[ $? == 1 ]]
@@ -46,6 +46,15 @@ done
 ```
 
 `mathlib` での PGO 効果は顕著で、同一ソースコード (`de05f38`) でも **非 PGO 313.8 G 命令 → PGO 282.3 G 命令（-10.0%）** の削減を達成しています。
+
+### 学習する CPU と動かす CPU を分ける
+
+PGO には、計測版のバイナリをその場で実行できる CPU が要ります。環境変数 `TARGET_CPU` を渡すと、**学習は手元の CPU 向け、最終ビルドだけ指定した CPU 向け**になります。
+
+- 計測用 VM へ送るバイナリは `TARGET_CPU=emeraldrapids` で作り、VM 上ではビルドしません。
+- [v0.1.0 の配布バイナリ](https://github.com/wogikaze/AITP/releases/tag/v0.1.0)は `TARGET_CPU=x86-64-v3` で作っています。AVX2 対応の x86-64 Linux で動きます。
+
+Arena の公開値は、計測機の CPU に合わせたビルド（`-Ctarget-cpu=native`）によるものです。配布バイナリの速度は同じ条件では計測していません。
 
 ## 2. 非 PIE 静的 glibc リンクと `crtbeginS.o` 差し替えトリック
 

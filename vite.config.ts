@@ -76,6 +76,7 @@ export default defineConfig(() => {
                 text: "4. カーネル実行と等価判定最適化",
                 items: [
                   { text: "ハッシュコンシング検査器 hc の設計", link: "/kernel/hc-engine.md" },
+                  { text: "派生規則とフィールドの直接読み出し", link: "/kernel/derived-rules.md" },
                   { text: "遅延 δ 簡約・投機的等価判定・Nat 展開順", link: "/kernel/lazy-delta-defeq.md" },
                   { text: "Copying-GC 評価器 fast_eval と健全性検証", link: "/kernel/fast-eval.md" },
                   { text: "並列スケジューラと順序独立保証", link: "/kernel/parallel-scheduler.md" },

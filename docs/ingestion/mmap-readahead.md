@@ -10,7 +10,7 @@ description: ゼロコピー mmap、MADV_WILLNEED による非同期先読みと
 1. **RSS の肥大化（ページキャッシュ課金）**: Linux の `RssFile` は、プロセスがページフォールトさせた `mmap` ページをそのままプロセスの RSS（`ru_maxrss`）に計上します。6.7 GB の `mathlib.ndjson` をそのまま最後まで読むと、読み込みバッファだけで **最大数 GB の RSS** が加算されてしまいます。
 2. **コールドキャッシュ時の同期 I/O ストール**: 逆に `MADV_DONTNEED` だけを高頻度に呼んだり、チャンク分割で複数スレッドが離れたオフセットを同時に読むと、カーネルの暗黙的なシーケンシャル先読み（readahead）が途切れ、クラウドディスク（Hyperdisk / EBS）上で毎回メジャーフォールト待ちが発生します。
 
-AITP は [src/reader/loader.rs](https://github.com/wogikaze/AITP/blob/main/src/reader/loader.rs) と [src/reader/parallel_ndjson.rs](https://github.com/wogikaze/AITP/blob/main/src/reader/parallel_ndjson.rs) で **スライディング `MADV_WILLNEED` 先読み＋末尾 `MADV_DONTNEED` 解放** を組み合わせ、両方の問題を同時に解決しています。
+AITP は [src/reader/loader.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/reader/loader.rs) と [src/reader/parallel_ndjson.rs](https://github.com/wogikaze/AITP/blob/v0.1.0/src/reader/parallel_ndjson.rs) で **スライディング `MADV_WILLNEED` 先読み＋末尾 `MADV_DONTNEED` 解放** を組み合わせ、両方の問題を同時に解決しています。
 
 ## ゼロコピー `MappedFile` とページ境界アラインメント
 
@@ -65,7 +65,7 @@ pub(crate) fn madvise_willneed(ptr: *const u8, length: usize) {
 
 ## 8〜16 MiB スライディングウィンドウ制御
 
-各ワーカーがチャンク（最大 40 MiB）をスキャンするホットループ `scan_slice_direct` では、**8 MiB ごとに処理済み範囲を解放し、同時に 8〜16 MiB 先の未読領域を非同期プリフェッチ**します。
+各ワーカーがチャンク（最大 40 MiB）をスキャンするホットループ `scan_slice_direct` では、**8 MiB ごとに処理済み範囲を解放し、同時に 8〜16 MiB 先の未読領域を非同期プリフェッチ**します。次のコードは要点の抜粋です。
 
 ```mermaid
 flowchart LR
@@ -127,6 +127,8 @@ GCE `c4-standard-8`（Hyperdisk Balanced）上のコールドキャッシュ（V
 
 ページキャッシュが温まっているとき（ウォーム実行）も、`madvise` の発行頻度は 8 MiB に 1 回（6.7 GB でも計 ~840 回のシステムコール）に過ぎないため、命令数へのオーバーヘッドは 0.1% 未満です。
 
+この計測は初版（`de05f38`）以前のもので、現在の `init` はウォーム実行で 0.50 s です。
+
 ## `MADV_DONTNEED` のファイルマップ vs 無名マップの違い
 
 Linux の `madvise(MADV_DONTNEED)` はマッピング種別によって挙動が根本的に異なる点に注意が必要です。
@@ -134,10 +136,11 @@ Linux の `madvise(MADV_DONTNEED)` はマッピング種別によって挙動が
 | マッピング種別 | `MADV_DONTNEED` の挙動 | AITP での用途 |
 |---|---|---|
 | `MAP_PRIVATE` + ファイル（`MappedFile`） | ページの PTE を落とし `RssFile` を減少。再アクセス時はファイルから再読込 | 入力 NDJSON / Susz のスキャン済み範囲解放 |
-| `MAP_SHARED` + `O_TMPFILE`（`BulkSlab`） | ダーティページを書き戻しつつ PTE を落とし RSS を減少。**データは保持** | 証明専用式ノード・メタデータの退避 |
+| `MAP_SHARED` + `O_TMPFILE`（`BulkSlab`） | ダーティページを書き戻しつつ PTE を落とし RSS を減少。**データは保持** | 証明専用式ノードの退避 |
+| `MAP_PRIVATE` + `O_TMPFILE`（`move_to_file`） | 書き込みが終わったデータをファイルへ写し、**同じ仮想アドレス**へ貼り直す。以後は再読込できるページになる | 検査中の名前・タスクの退避 |
 | `MAP_PRIVATE \| MAP_ANONYMOUS` | 物理ページを破棄し、再アクセス時は **ゼロページ** で初期化 | 遅延再計算可能な `metas` や Tier-1 ヒープのページ返却 |
 
-この 3 つの性質を正確に使い分けることが、次章以降の RSS 最小化アーキテクチャの基盤になっています。
+この 4 つの性質を正確に使い分けることが、次章以降の RSS 最小化アーキテクチャの基盤になっています。
 
 ## 関連ページ
 
@@ -149,5 +152,5 @@ Linux の `madvise(MADV_DONTNEED)` はマッピング種別によって挙動が
 1. Linux `madvise(2)` manual page (`MADV_WILLNEED`, `MADV_DONTNEED`, `MADV_SEQUENTIAL`, `MADV_RANDOM`). https://man7.org/linux/man-pages/man2/madvise.2.html
 2. Linux `mmap(2)` manual page (`MAP_PRIVATE`, `MAP_SHARED`, `MAP_NORESERVE`, `MAP_FIXED`). https://man7.org/linux/man-pages/man2/mmap.2.html
 3. Mel Gorman. *Understanding the Linux Virtual Memory Manager*. Prentice Hall, 2004. https://www.kernel.org/doc/gorman/
-4. Viktor Leis et al. *Are You Sure You Want to Use MMAP in Your Database Management System?*. CIDR 2022. https://db.cs.cmu.edu/mmap-cidr2022/
+4. Andrew Crotty, Viktor Leis, Andrew Pavlo. *Are You Sure You Want to Use MMAP in Your Database Management System?*. CIDR 2022. https://www.cidrdb.org/cidr2022/papers/p13-crotty.pdf
 5. Linux Kernel Documentation — Page Cache & Readahead (`mm/readahead.c`). https://docs.kernel.org/admin-guide/mm/
